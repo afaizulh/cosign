@@ -84,6 +84,26 @@
           <i class="bx bx-upload"></i> Upload images
         </button>
         <span class="text-[11px] text-slate-400">or drag &amp; drop onto the canvas</span>
+        <details class="relative ml-auto">
+          <summary class="list-none cursor-pointer text-[11px] font-bold text-slate-500 hover:text-studio-navy">
+            <i class="bx bx-crop"></i> <%= it.canvas.w %> × <%= it.canvas.h %>
+          </summary>
+          <form method="post" action="/studio/works/<%= it.work.id %>/canvas"
+            class="absolute right-0 z-30 mt-2 w-64 bg-white border border-slate-200 rounded-xl p-3 shadow-lg space-y-2">
+            <p class="text-[11px] text-slate-500">Canvas size (px). Layers keep their relative position.</p>
+            <div class="flex items-center gap-1.5">
+              <input name="canvas_w" type="text" inputmode="numeric" pattern="[0-9]*" required value="<%= it.canvas.w %>"
+                class="w-full border border-slate-300 rounded-lg px-2 py-1 text-xs" />
+              <span class="text-slate-400">×</span>
+              <input name="canvas_h" type="text" inputmode="numeric" pattern="[0-9]*" required value="<%= it.canvas.h %>"
+                class="w-full border border-slate-300 rounded-lg px-2 py-1 text-xs" />
+            </div>
+            <button type="submit"
+              class="w-full bg-studio-navy text-white px-3 py-1.5 rounded-lg text-[11px] font-bold hover:bg-studio-navy-deep">
+              Apply size
+            </button>
+          </form>
+        </details>
       </div>
     <% } %>
 
