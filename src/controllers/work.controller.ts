@@ -6,7 +6,7 @@ import { CommentModel } from "../models/comment.model";
 import { requireAuth, getUserId } from "../middleware/auth.middleware";
 import { UserModel } from "../models/user.model";
 import { view, redirect, flashSuccess, flashError, renderFragment, type AppEnv } from "../view";
-import { partsByCategory, latestParts, parseViewBox, partLayout, layersFor, slotGroups } from "../composition";
+import { partsByCategory, defaultParts, parseViewBox, partLayout, layersFor, slotGroups } from "../composition";
 import {
   saveImage,
   putUpload,
@@ -359,7 +359,7 @@ export function workAdminController(db: Db) {
         k.type === "2d" ? PART_CATEGORY.filter((kat) => !present.includes(kat)) : [];
       return {
         ...k,
-        parts: latestParts(parts),
+        parts: defaultParts(parts),
         like_count: likesByWork[id] ?? 0,
         part_count: parts.length,
         asset_count: assetsByWork[id] ?? 0,
@@ -2031,7 +2031,7 @@ export function workPublicController(db: Db) {
     }
     const data = {
       ...item,
-      parts: latestParts(parts),
+      parts: defaultParts(parts),
       like_count,
       liked,
     };

@@ -2620,3 +2620,90 @@ describe("Web ï¿½ artboard follows the artwork (blush-like)", () => {
     });
   });
 });
+
+describe("Web — artboard size control + card matches default variant", () => {
+  test("builder exposes a canvas size form that resizes the artboard", async () => {
+    const app = await createTestApp();
+    const cookie = await registerUser(app);
+    const create = await app.request("/studio/works", {
+      method: "POST",
+      headers: { cookie, ...formPostHeaders },
+      body: new URLSearchParams({ title: "Resize", description: "", category: "design" }).toString(),
+    });
+    const workId = create.headers.get("location")!.split("/").pop()!;
+
+    const before = await (await app.request(`/studio/works/${workId}/slots`, { headers: { cookie } })).text();
+    expect(before).toContain(`action="/studio/works/${workId}/canvas"`);
+    expect(before).toContain('name="canvas_w"');
+    expect(before).toContain('name="canvas_h"');
+
+    await app.request(`/studio/works/${workId}/canvas`, {
+      method: "POST",
+      headers: { cookie, ...formPostHeaders },
+      body: new URLSearchParams({ canvas_w: "1600", canvas_h: "900" }).toString(),
+    });
+    const after = await (await app.request(`/studio/works/${workId}/slots`, { headers: { cookie } })).text();
+    expect(after).toContain("aspect-ratio: 1600 / 900");
+
+    await app.request(`/studio/works/${workId}/delete`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+    });
+  });
+
+  test("explore card shows the slot default variant, not the newest upload", async () => {
+    const app = await createTestApp();
+    const cookie = await registerUser(app);
+    const create = await app.request("/studio/works", {
+      method: "POST",
+      headers: { cookie, ...formPostHeaders },
+      body: new URLSearchParams({ title: "CardDefault", description: "", category: "design" }).toString(),
+    });
+    const workId = create.headers.get("location")!.split("/").pop()!;
+    await app.request(`/studio/works/${workId}/slots`, {
+      method: "POST",
+      headers: { cookie, ...formPostHeaders },
+      body: new URLSearchParams({ label: "Head" }).toString(),
+    });
+    const builder = await (await app.request(`/studio/works/${workId}/slots`, { headers: { cookie } })).text();
+    const slotId = builder.match(/action="[^"]*\/slots\/([0-9a-f-]+)\/parts"/)?.[1]!;
+
+    const form = new FormData();
+    form.append("media", pngFile("first.png", 140, 150));
+    form.append("media", pngFile("second.png", 140, 150));
+    await app.request(`/studio/works/${workId}/slots/${slotId}/parts`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+      body: form,
+    });
+
+    const page = await (await app.request(`/studio/works/${workId}/slots`, { headers: { cookie } })).text();
+    const partIds = [...page.matchAll(/action="[^"]*\/parts\/([0-9a-f-]+)\/default"/g)].map((m) => m[1]!);
+    // Newest (partIds[0]) is default; the older one is second in the list.
+    const [newest, older] = partIds as [string, string];
+    await app.request(`/studio/works/${workId}/slots/${slotId}/parts/${older}/default`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+    });
+
+    // Public page shows the default (older) variant's image.
+    const detail = await (await app.request(`/works/${workId}`)).text();
+    const shown = detail.match(/<img data-layer="head"[\s\S]*?src="([^"]+)"/)?.[1]!;
+    const cardImage = (html: string) =>
+      html.match(new RegExp(`href="/works/${workId}"[\\s\\S]{0,600}?src="([^"]+)"`))?.[1];
+
+    // Both variants exist; which one is newest?
+    const explore = await (await app.request("/")).text();
+    const newestSrc = await (async () => {
+      const b = await (await app.request(`/studio/works/${workId}/slots`, { headers: { cookie } })).text();
+      return b.match(new RegExp(`data-part-id="${newest}"[\\s\\S]{0,200}?data-src="([^"]+)"`))?.[1];
+    })();
+    expect(shown).not.toBe(newestSrc);
+    expect(cardImage(explore)).toBe(shown);
+
+    await app.request(`/studio/works/${workId}/delete`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+    });
+  });
+});
