@@ -103,8 +103,19 @@
           class="absolute object-contain cursor-move select-none touch-none"
           style="left: <%= l.box.left %>; top: <%= l.box.top %>; width: <%= l.box.width %>; height: <%= l.box.height %>; z-index: <%= l.slot.z_index %>;" />
       <% }) %>
-      <div id="resize-handle"
-        class="hidden absolute w-4 h-4 -ml-2 -mt-2 rounded-full bg-studio-gold border-2 border-white shadow cursor-nwse-resize touch-none z-50"></div>
+      <% [
+        ["nw", "cursor-nwse-resize"],
+        ["n", "cursor-ns-resize"],
+        ["ne", "cursor-nesw-resize"],
+        ["w", "cursor-ew-resize"],
+        ["e", "cursor-ew-resize"],
+        ["sw", "cursor-nesw-resize"],
+        ["s", "cursor-ns-resize"],
+        ["se", "cursor-nwse-resize"],
+      ].forEach(function (h) { %>
+        <div <%~ h[0] === "se" ? 'id="resize-handle"' : "" %> data-resize="<%= h[0] %>"
+          class="resize-handle hidden absolute w-4 h-4 -ml-2 -mt-2 rounded-full bg-studio-gold border-2 border-white shadow touch-none z-50 <%= h[1] %>"></div>
+      <% }) %>
       <% if (it.layers.length === 0) { %>
         <p class="absolute inset-0 flex items-center justify-center text-sm text-slate-400 px-6 text-center pointer-events-none">
           Drop your image files here

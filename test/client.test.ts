@@ -159,6 +159,98 @@ describe("canvas editor (DOM)", () => {
   });
 });
 
+describe("canvas editor — four-side resize + free move", () => {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function resizeFrom(
+    win: InstanceType<typeof Window>,
+    side: string,
+    dx: number,
+    dy: number
+  ) {
+    const handle = win.document.querySelector(`.resize-handle[data-resize="${side}"]`) as unknown as {
+      dispatchEvent: (event: unknown) => boolean;
+    };
+    expect(handle).toBeTruthy();
+    const start = new win.MouseEvent("pointerdown", { clientX: 200, clientY: 250, bubbles: true, cancelable: true });
+    Object.assign(start, { pointerId: 2 });
+    handle.dispatchEvent(start);
+    const move = new win.MouseEvent("pointermove", { clientX: 200 + dx, clientY: 250 + dy, bubbles: true });
+    Object.assign(move, { pointerId: 2 });
+    handle.dispatchEvent(move);
+    const up = new win.MouseEvent("pointerup", { clientX: 200 + dx, clientY: 250 + dy, bubbles: true });
+    Object.assign(up, { pointerId: 2 });
+    handle.dispatchEvent(up);
+  }
+
+  const boxOf = (win: InstanceType<typeof Window>) => {
+    const el = win.document.querySelector("#compose img[data-slot-id]") as unknown as {
+      style: Record<string, string>;
+    };
+    return {
+      left: parseFloat(el.style.left),
+      top: parseFloat(el.style.top),
+      width: parseFloat(el.style.width),
+      height: parseFloat(el.style.height),
+    };
+  };
+
+  test("resizing from the east edge keeps the west edge pinned", async () => {
+    const { win } = await mountBuilder();
+    const before = boxOf(win);
+    resizeFrom(win, "e", 40, 0); // +40px on a 400px canvas = +10%
+    const after = boxOf(win);
+    expect(after.width).toBeCloseTo(before.width + 10, 1);
+    expect(after.left).toBeCloseTo(before.left, 1);
+    expect(after.top).toBeCloseTo(before.top + (before.height - after.height) / 2, 1);
+  });
+
+  test("resizing from the north edge keeps the south edge pinned", async () => {
+    const { win } = await mountBuilder();
+    const before = boxOf(win);
+    const bottomBefore = before.top + before.height;
+    resizeFrom(win, "n", 0, 40); // drag down → shrink from the top
+    const after = boxOf(win);
+    expect(after.height).toBeLessThan(before.height);
+    expect(after.top + after.height).toBeCloseTo(bottomBefore, 1);
+  });
+
+  test("resizing from the north-west corner keeps the south-east corner pinned", async () => {
+    const { win } = await mountBuilder();
+    const before = boxOf(win);
+    const rightBefore = before.left + before.width;
+    const bottomBefore = before.top + before.height;
+    resizeFrom(win, "nw", 30, 30);
+    const after = boxOf(win);
+    expect(after.left + after.width).toBeCloseTo(rightBefore, 1);
+    expect(after.top + after.height).toBeCloseTo(bottomBefore, 1);
+  });
+
+  test("a small layer can still be dragged to the bottom of the canvas", async () => {
+    const { win, canvasImage, field } = await mountBuilder();
+    // Shrink hard, then drag down past the old anchor clamp.
+    resizeFrom(win, "se", -140, -140); // 100% → 65% width
+    // Move pointer far below the canvas.
+    const el = canvasImage();
+    const start = new win.MouseEvent("pointerdown", { clientX: 200, clientY: 250, bubbles: true, cancelable: true });
+    Object.assign(start, { pointerId: 1 });
+    el.dispatchEvent(start);
+
+    const move = new win.MouseEvent("pointermove", { clientX: 200, clientY: 1200, bubbles: true });
+    Object.assign(move, { pointerId: 1 });
+    win.document.getElementById("compose")!.dispatchEvent(move);
+    const up = new win.MouseEvent("pointerup", { clientX: 200, clientY: 1200, bubbles: true });
+    Object.assign(up, { pointerId: 1 });
+    el.dispatchEvent(up);
+
+    const partId = canvasImage().dataset.partId!;
+    const ay = Number(field(`part_${partId}_ay`)!.value);
+    // Old clamp stopped at 2 (and render clamped to 1); moving far down needs > 2.
+    expect(ay).toBeLessThan(0);
+    void wait;
+  });
+});
+
 describe("canvas editor — Ctrl+S + autosave", () => {
   /** Wait for the debounced autosave (700 ms) to fire. */
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

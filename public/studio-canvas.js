@@ -18,7 +18,7 @@
   const canvasW = Number(compose.dataset.canvasW) || 900;
   const canvasH = Number(compose.dataset.canvasH) || 1200;
 
-  const handle = document.getElementById("resize-handle");
+  const handles = [...compose.querySelectorAll(".resize-handle")];
   const saveBar = document.getElementById("save-bar");
   const saveBtn = document.getElementById("layout-save");
 
@@ -155,12 +155,22 @@
     setField(`part_${layer.partId}_override`, layer.override ? 1 : 0);
   }
 
-  function placeHandle(layer) {
-    if (!handle) return;
+  /** Edge midpoints sit on the box edge for their axis; corners on both. */
+  function placeHandles(layer) {
+    if (!layer) return;
     const box = boxOf(layer);
-    handle.style.left = `${round(box.left + box.width)}%`;
-    handle.style.top = `${round(box.top + box.height)}%`;
-    handle.classList.remove("hidden");
+    for (const el of handles) {
+      const side = el.dataset.resize;
+      const x = side.includes("w") ? box.left : side.includes("e") ? box.left + box.width : box.left + box.width / 2;
+      const y = side.includes("n") ? box.top : side.includes("s") ? box.top + box.height : box.top + box.height / 2;
+      el.style.left = `${round(x)}%`;
+      el.style.top = `${round(y)}%`;
+      el.classList.remove("hidden");
+    }
+  }
+
+  function hideHandles() {
+    for (const el of handles) el.classList.add("hidden");
   }
 
   function select(layer) {
@@ -172,7 +182,8 @@
       other.el.classList.toggle("outline-studio-gold", on);
       other.el.classList.toggle("outline-offset-0", on);
     }
-    placeHandle(layer);
+    if (layer) placeHandles(layer);
+    else hideHandles();
   }
 
   // --- drag -------------------------------------------------------------
@@ -180,6 +191,7 @@
   let drag = null;
 
   compose.addEventListener("pointerdown", (event) => {
+    if (event.target.closest(".resize-handle")) return;
     const el = event.target.closest("img[data-slot-id]");
     if (!el) return;
     const layer = layers.find((l) => l.el === el);
@@ -206,11 +218,11 @@
     // pointer delta, so the artwork stays under the cursor.
     const width = sizeOf(layer) || 1;
     const height = width * unitOf(layer);
-    layer.ax = clamp(origin.ax - dx / width, -1, 2);
-    layer.ay = clamp(origin.ay - dy / height, -1, 2);
+    layer.ax = clamp(origin.ax - dx / width, -100, 100);
+    layer.ay = clamp(origin.ay - dy / height, -100, 100);
 
     apply(layer);
-    placeHandle(layer);
+    placeHandles(layer);
     markDirty();
   });
 
@@ -222,30 +234,78 @@
   compose.addEventListener("pointerup", endDrag);
   compose.addEventListener("pointercancel", endDrag);
 
-  // --- resize handle ----------------------------------------------------
+  // --- resize handles (four corners: the opposite corner stays pinned) ---
 
-  if (handle) {
+  for (const handle of handles) {
     let resize = null;
     handle.addEventListener("pointerdown", (event) => {
       if (!selected) return;
       event.preventDefault();
       event.stopPropagation();
       handle.setPointerCapture(event.pointerId);
+      const box = boxOf(selected);
       resize = {
         layer: selected,
+        side: handle.dataset.resize,
         rect: compose.getBoundingClientRect(),
         startX: event.clientX,
-        startSize: sizeOf(selected),
+        startY: event.clientY,
+        startWidth: box.width,
+        startHeight: box.height,
+        startLeft: box.left,
+        startTop: box.top,
+        slotX: selected.slotX * 100,
+        slotY: selected.slotY * 100,
       };
     });
     handle.addEventListener("pointermove", (event) => {
       if (!resize) return;
-      const dx = (event.clientX - resize.startX) / resize.rect.width;
-      const size = clamp(resize.startSize + dx, 0.01, 3);
-      resize.layer.partWidth = size;
-      resize.layer.override = true;
-      apply(resize.layer);
-      placeHandle(resize.layer);
+      const { layer, side, rect, startWidth, startHeight, startLeft, startTop, slotX, slotY } =
+        resize;
+      const dx = ((event.clientX - resize.startX) / rect.width) * 100;
+      const dy = ((event.clientY - resize.startY) / rect.height) * 100;
+      const ratio = startHeight ? startHeight / startWidth : 1;
+
+      // Width drives the box (height follows the image aspect). An edge handle
+      // scales only its own axis; a corner combines both and picks the larger
+      // delta so diagonal dragging feels natural.
+      const hasX = side.includes("e") || side.includes("w");
+      const hasY = side.includes("n") || side.includes("s");
+      let width;
+      if (hasX && hasY) {
+        const rawWidth = side.includes("e") ? startWidth + dx : startWidth - dx;
+        const rawHeight = side.includes("s") ? startHeight + dy : startHeight - dy;
+        const fromHeight = rawHeight / (ratio || 1);
+        const useHeight = Math.abs(rawHeight - startHeight) > Math.abs(rawWidth - startWidth) * ratio;
+        width = useHeight ? fromHeight : rawWidth;
+      } else if (hasX) {
+        width = side.includes("e") ? startWidth + dx : startWidth - dx;
+      } else {
+        width = (side.includes("s") ? startHeight + dy : startHeight - dy) / (ratio || 1);
+      }
+      width = clamp(width, 1, 300);
+      const height = width * ratio;
+
+      layer.partWidth = width / 100;
+      layer.override = true;
+
+      // Keep the opposite edge (or the centre, for an edge perpendicular to
+      // the drag) fixed: recompute the anchor for the new box.
+      const left = side.includes("w")
+        ? startLeft + (startWidth - width)
+        : side.includes("e")
+          ? startLeft
+          : startLeft + (startWidth - width) / 2;
+      const top = side.includes("n")
+        ? startTop + (startHeight - height)
+        : side.includes("s")
+          ? startTop
+          : startTop + (startHeight - height) / 2;
+      layer.ax = width ? (slotX - left) / width : layer.ax;
+      layer.ay = height ? (slotY - top) / height : layer.ay;
+
+      apply(layer);
+      placeHandles(layer);
       markDirty();
     });
     const endResize = (event) => {
@@ -259,8 +319,6 @@
 
   // --- keyboard nudging -------------------------------------------------
 
-  // --- keyboard nudging -------------------------------------------------
-
   document.addEventListener("keydown", (event) => {
     if (!selected) return;
     const tag = (event.target.tagName || "").toLowerCase();
@@ -271,16 +329,16 @@
     let handled = true;
     switch (event.key) {
       case "ArrowLeft":
-        selected.ax = clamp(selected.ax - step / width, -1, 2);
+        selected.ax = clamp(selected.ax - step / width, -100, 100);
         break;
       case "ArrowRight":
-        selected.ax = clamp(selected.ax + step / width, -1, 2);
+        selected.ax = clamp(selected.ax + step / width, -100, 100);
         break;
       case "ArrowUp":
-        selected.ay = clamp(selected.ay - step / height, -1, 2);
+        selected.ay = clamp(selected.ay - step / height, -100, 100);
         break;
       case "ArrowDown":
-        selected.ay = clamp(selected.ay + step / height, -1, 2);
+        selected.ay = clamp(selected.ay + step / height, -100, 100);
         break;
       default:
         handled = false;
@@ -288,7 +346,7 @@
     if (!handled) return;
     event.preventDefault();
     apply(selected);
-    placeHandle(selected);
+    placeHandles(selected);
     markDirty();
   });
 
@@ -354,7 +412,7 @@
     layer.el.classList.remove("hidden");
     apply(layer);
     if (layer === selected) {
-      placeHandle(layer);
+      placeHandles(layer);
     }
     rememberPreview(partId);
   });
@@ -371,7 +429,7 @@
   for (const layer of layers) {
     layer.el.addEventListener("load", () => {
       apply(layer);
-      if (layer === selected) placeHandle(layer);
+      if (layer === selected) placeHandles(layer);
     });
   }
 
@@ -526,7 +584,7 @@
       layer.el.remove();
       if (selected === layer) {
         selected = null;
-        handle?.classList.add("hidden");
+        hideHandles();
       }
     },
 
@@ -555,7 +613,7 @@
       layer.el.classList.remove("hidden");
       apply(layer);
       if (layer === selected) {
-        placeHandle(layer);
+        placeHandles(layer);
       }
       markPreviewed(layer.slotKey, detail.partId);
     },
