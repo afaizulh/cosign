@@ -121,6 +121,18 @@ function layerLabelFromFile(name: string): string {
 }
 
 /**
+ * Base name used to group dropped variants: `head-1.png` / `head_2.png` /
+ * `head (3).png` all target the same "Head" layer, while `head-blue.png` keeps
+ * its own name. Groups are then matched to an existing slot by slug, so a drop
+ * can add variants to a layer the creator already made.
+ */
+function dropBaseName(name: string): string {
+  const base = name.replace(/\.[^.]+$/, "").trim();
+  const stripped = base.replace(/(?:[-_ ]+\d+|\(\d+\))$/g, "").trim();
+  return stripped || base;
+}
+
+/**
  * Default width for a freshly uploaded image: its natural size on this canvas,
  * capped at the canvas width. Beginners never type a percentage this way.
  */
@@ -192,6 +204,29 @@ async function readImageSize(file: File) {
   } catch {
     return null;
   }
+}
+
+/** Validate + store one uploaded image, returning its path and natural size. */
+async function storeImage(
+  file: File
+): Promise<
+  | { ok: true; path: string; size: { width: number; height: number } | null }
+  | { ok: false; error: string }
+> {
+  const check = saveImage(file);
+  if (!check.ok) return { ok: false, error: check.error };
+  const size = await readImageSize(file);
+  try {
+    await putUploadFile(check.path, file);
+    if (!(await uploadExists(check.path))) {
+      await removeUpload(check.path).catch(() => {});
+      return { ok: false, error: "failed to save the image on the server." };
+    }
+  } catch {
+    await removeUpload(check.path).catch(() => {});
+    return { ok: false, error: "failed to save the image on the server." };
+  }
+  return { ok: true, path: check.path, size };
 }
 export const TYPE_LIST = ["2d", "3d"];
 const ASSET_EXTS = ["glb", "gltf", "obj", "fbx", "stl", "usdz"];
@@ -700,12 +735,20 @@ export function workAdminController(db: Db) {
 
     for (const [slotId, entry] of touched) {
       const slot = byId.get(slotId)!;
-      await work.updateSlotLayout(slotId, {
+      const next = {
         anchorX: clamp01(entry.x ?? slot.anchor_x),
         anchorY: clamp01(entry.y ?? slot.anchor_y),
         sizeRatio:
           entry.size === undefined ? slot.size_ratio : Math.min(3, Math.max(0.01, entry.size)),
-      });
+      };
+      if (
+        next.anchorX === slot.anchor_x &&
+        next.anchorY === slot.anchor_y &&
+        next.sizeRatio === slot.size_ratio
+      ) {
+        continue;
+      }
+      await work.updateSlotLayout(slotId, next);
     }
 
     // Variant anchors are clamped wider than 0..1: a cropped part may need its
@@ -714,7 +757,7 @@ export function workAdminController(db: Db) {
     for (const [partId, entry] of touchedParts) {
       const part = await work.findPart(partId);
       if (!part || part.work_id !== workId) continue;
-      await work.updatePartBox(partId, {
+      const next = {
         anchorX: Math.min(2, Math.max(-1, entry.ax ?? part.anchor_x)),
         anchorY: Math.min(2, Math.max(-1, entry.ay ?? part.anchor_y)),
         widthRatio:
@@ -722,7 +765,16 @@ export function workAdminController(db: Db) {
             ? part.width_ratio
             : Math.min(3, Math.max(0.01, entry.size)),
         override: entry.override ?? part.size_override,
-      });
+      };
+      if (
+        next.anchorX === part.anchor_x &&
+        next.anchorY === part.anchor_y &&
+        next.widthRatio === part.width_ratio &&
+        next.override === part.size_override
+      ) {
+        continue;
+      }
+      await work.updatePartBox(partId, next);
       changedParts++;
     }
 
@@ -993,7 +1045,7 @@ export function workAdminController(db: Db) {
       maxSize: MAX_MULTI_BODY,
       onError: (c) => {
         flashError(c, "Those files are too large.");
-        return redirect(c, `/studio/works/${c.req.param("id")!}/slots`);
+        return failRedirect(c, `/studio/works/${c.req.param("id")!}/slots`);
       },
     }),
     async (c) => {
@@ -1001,7 +1053,7 @@ export function workAdminController(db: Db) {
       const item = await work.findById(id);
       if (!item || !isOwner(item, c.get("userId") as string)) {
         flashError(c, "Work not found.");
-        return redirect(c, "/studio/works");
+        return failRedirect(c, "/studio/works");
       }
       const body = await c.req.parseBody({ all: true });
       await applyLayoutFields(body, id);
@@ -1013,89 +1065,170 @@ export function workAdminController(db: Db) {
       );
       if (files.length === 0) {
         flashError(c, "Drop at least one image.");
-        return redirect(c, `/studio/works/${id}/slots`);
+        return failRedirect(c, `/studio/works/${id}/slots`);
       }
 
       const canvas = parseViewBox(await work.viewBox(id));
       const before = (await work.slots(id)).length;
-      let added = 0;
-      const createdSlotIds: string[] = [];
+      let slotCount = before;
+      const errors: string[] = [];
+
+      // Same-base files (`head-1.png`, `head-2.png`) land as variants of one
+      // layer instead of spawning one layer per file. Different names keep
+      // their own layer, so a mixed drop still creates the whole stack.
+      const groups = new Map<string, { label: string; files: File[] }>();
       for (const file of files) {
-        if ((await work.slots(id)).length >= MAX_SLOTS) {
-          flashError(c, `A work can have at most ${MAX_SLOTS} layers.`);
-          break;
+        const label = layerLabelFromFile(dropBaseName(file.name));
+        const key = slugify(label) || "layer";
+        const group = groups.get(key) ?? { label, files: [] };
+        group.files.push(file);
+        groups.set(key, group);
+      }
+
+      let added = 0;
+      const touched: {
+        slotId: string;
+        created: boolean;
+        hadParts: boolean;
+        freshIds: string[];
+      }[] = [];
+
+      for (const [key, group] of groups) {
+        const existingSlot = await work.findSlotByKey(id, key);
+        const existingParts = existingSlot ? await work.partsBySlot(existingSlot.id) : [];
+        const hadParts = existingParts.length > 0;
+        const hasDefault = existingParts.some((p) => p.is_default === 1);
+        if (!existingSlot && slotCount >= MAX_SLOTS) {
+          errors.push(`A work can have at most ${MAX_SLOTS} layers. Skipped “${group.label}”.`);
+          continue;
         }
-        const check = saveImage(file);
-        if (!check.ok) {
-          flashError(c, check.error);
-          break;
+        const room = MAX_VARIANTS - existingParts.length;
+        if (room <= 0) {
+          errors.push(`“${group.label}” is full (max ${MAX_VARIANTS} variants).`);
+          continue;
         }
-        const size = await readImageSize(file);
-        await putUploadFile(check.path, file);
-        if (!(await uploadExists(check.path))) {
-          flashError(c, "Failed to save the image on the server.");
-          break;
+        let candidates = group.files;
+        if (group.files.length > room) {
+          errors.push(`Only ${room} more variant${room === 1 ? "" : "s"} for “${group.label}”.`);
+          candidates = group.files.slice(0, room);
         }
-        // One file = one layer named after the file. No numbers, no questions.
-        const label = layerLabelFromFile(file.name);
-        const slotId = await work.addSlot({
-          workId: id,
-          slotKey: await uniqueSlotKey(id, slugify(label) || "layer"),
-          label,
-          zIndex: topZ(await work.slots(id)),
-          swappable: 1,
-          anchorX: 0.5,
-          anchorY: 0.5,
-        });
-        await work.addPart({
-          workId: id,
-          category: slugify(label) || "layer",
-          mediaPath: check.path,
-          mediaType: file.type,
-          slotId,
-          anchorX: 0.5,
-          anchorY: 0.5,
-          widthRatio: naturalWidthRatio(size, canvas),
-          naturalW: size?.width ?? null,
-          naturalH: size?.height ?? null,
-          isDefault: true,
-        });
-        createdSlotIds.push(slotId);
-        added++;
+
+        let slot: { id: string } | null = existingSlot;
+        let created = false;
+        let addedHere = 0;
+        const freshIds: string[] = [];
+        for (const file of candidates) {
+          const saved = await storeImage(file);
+          if (!saved.ok) {
+            errors.push(`${file.name}: ${saved.error}`);
+            continue;
+          }
+          try {
+            if (!slot) {
+              const newId = await work.addSlot({
+                workId: id,
+                slotKey: key,
+                label: group.label,
+                zIndex: topZ(await work.slots(id)),
+                swappable: 1,
+                anchorX: 0.5,
+                anchorY: 0.5,
+              });
+              slot = { id: newId };
+              created = true;
+              slotCount++;
+            }
+            const partId = await work.addPart({
+              workId: id,
+              category: key,
+              mediaPath: saved.path,
+              mediaType: file.type,
+              slotId: slot.id,
+              anchorX: 0.5,
+              anchorY: 0.5,
+              widthRatio: naturalWidthRatio(saved.size, canvas),
+              naturalW: saved.size?.width ?? null,
+              naturalH: saved.size?.height ?? null,
+              isDefault: !hasDefault && addedHere === 0,
+            });
+            freshIds.push(partId);
+            addedHere++;
+            added++;
+          } catch {
+            await removeUpload(saved.path).catch(() => {});
+            errors.push(`${file.name}: failed to save the image on the server.`);
+            if (created && slot && addedHere === 0) {
+              await work.deleteSlot(slot.id);
+              slot = null;
+              created = false;
+              slotCount--;
+            }
+          }
+        }
+        if (slot && addedHere > 0) {
+          touched.push({ slotId: slot.id, created, hadParts, freshIds });
+        }
+      }
+
+      if (added === 0) {
+        flashError(c, errors.join(" ") || "Nothing was added.");
+        return failRedirect(c, `/studio/works/${id}/slots`);
       }
 
       if (isHtmx(c)) {
         // First layers ever: no strip / layout form / cards container yet.
-        if (before === 0 || createdSlotIds.length === 0) {
+        if (before === 0) {
           c.header("HX-Refresh", "true");
           return c.body(null, 200);
         }
-        const cards = (
-          await Promise.all(createdSlotIds.map((slotId) => slotCard(id, slotId)))
-        ).filter((card): card is NonNullable<typeof card> => card !== null);
-        c.header("HX-Trigger", JSON.stringify({ "cosign:layers": cards.map(layerPayload) }));
-        return c.html(
-          [
-            // primary target: #layer-cards (append)
-            ...cards.map((card) => renderFragment("studio/partials/slot-card", card)),
-            // out-of-band: hidden layout fields (chips are cloned client-side)
-            ...cards.map((card) =>
-              renderFragment("studio/partials/layout-inputs", {
-                slot: card.g.slot,
-                parts: card.g.parts,
-                oob: "beforeend:#layout-form",
-              })
-            ),
-          ].join("")
-        );
+        const layersPayload: unknown[] = [];
+        const fragments: string[] = [];
+        for (const entry of touched) {
+          const card = await slotCard(id, entry.slotId);
+          if (!card) continue;
+          if (entry.created) {
+            // Primary target: #layer-cards (append)
+            fragments.push(renderFragment("studio/partials/slot-card", card));
+          } else {
+            // Existing card: replace it in place instead of duplicating it.
+            fragments.push(
+              renderFragment("studio/partials/slot-card", { ...card, oob: "outerHTML" })
+            );
+          }
+          const fresh = card.g.parts.filter((p) => entry.freshIds.includes(p.id));
+          fragments.push(
+            renderFragment("studio/partials/layout-inputs", {
+              slot: card.g.slot,
+              parts: entry.created ? card.g.parts : fresh,
+              partsOnly: !entry.created,
+              oob: "beforeend:#layout-form",
+            })
+          );
+          // A slot that had no image before has no canvas layer yet.
+          if (!entry.hadParts && card.g.defaultId) layersPayload.push(layerPayload(card));
+        }
+        const triggers: Record<string, unknown> = {};
+        if (layersPayload.length > 0) triggers["cosign:layers"] = layersPayload;
+        if (errors.length > 0) {
+          triggers["cosign:toast"] = { type: "error", message: errors.join(" ") };
+        }
+        if (Object.keys(triggers).length > 0) {
+          c.header("HX-Trigger", JSON.stringify(triggers));
+        }
+        return c.html(fragments.join(""));
       }
 
-      flashSuccess(
-        c,
-        added === 0
-          ? "Nothing was added."
-          : `${added} layer${added === 1 ? "" : "s"} added. Drag them on the canvas to arrange.`
-      );
+      if (errors.length > 0) {
+        flashError(
+          c,
+          `${added} image${added === 1 ? "" : "s"} added. ${errors.join(" ")}`
+        );
+      } else {
+        flashSuccess(
+          c,
+          `${added} layer${added === 1 ? "" : "s"} added. Drag them on the canvas to arrange.`
+        );
+      }
       return redirect(c, `/studio/works/${id}/slots`);
     }
   );
@@ -1330,7 +1463,7 @@ export function workAdminController(db: Db) {
       maxSize: MAX_MULTI_BODY,
       onError: (c) => {
         flashError(c, "Upload too large.");
-        return redirect(c, `/studio/works/${c.req.param("id")!}/slots`);
+        return failRedirect(c, `/studio/works/${c.req.param("id")!}/slots`);
       },
     }),
     async (c) => {
@@ -1338,12 +1471,12 @@ export function workAdminController(db: Db) {
       const item = await work.findById(id);
       if (!item || !isOwner(item, c.get("userId") as string)) {
         flashError(c, "Work not found.");
-        return redirect(c, "/studio/works");
+        return failRedirect(c, "/studio/works");
       }
       const slot = await work.findSlot(c.req.param("sid")!);
       if (!slot || slot.work_id !== id) {
         flashError(c, "Slot not found.");
-        return redirect(c, `/studio/works/${id}/slots`);
+        return failRedirect(c, `/studio/works/${id}/slots`);
       }
 
       // `all: true` — a <input multiple> sends the same field name many times,
@@ -1357,15 +1490,24 @@ export function workAdminController(db: Db) {
       );
       if (files.length === 0) {
         flashError(c, "Choose at least one image to upload.");
-        return redirect(c, `/studio/works/${id}/slots`);
+        return failRedirect(c, `/studio/works/${id}/slots`);
       }
       if (files.length > MAX_MULTI_FILES) {
         flashError(c, `Upload at most ${MAX_MULTI_FILES} files at a time.`);
-        return redirect(c, `/studio/works/${id}/slots`);
+        return failRedirect(c, `/studio/works/${id}/slots`);
       }
-      if ((await work.partsBySlot(slot.id)).length + files.length > MAX_VARIANTS) {
+
+      const existingParts = await work.partsBySlot(slot.id);
+      const room = MAX_VARIANTS - existingParts.length;
+      if (room <= 0) {
         flashError(c, `This slot is full (max ${MAX_VARIANTS} variants).`);
-        return redirect(c, `/studio/works/${id}/slots`);
+        return failRedirect(c, `/studio/works/${id}/slots`);
+      }
+      const errors: string[] = [];
+      let candidates = files;
+      if (files.length > room) {
+        errors.push(`Only ${room} more variant${room === 1 ? "" : "s"} can be added.`);
+        candidates = files.slice(0, room);
       }
 
       const canvas = parseViewBox(item.view_box);
@@ -1374,61 +1516,58 @@ export function workAdminController(db: Db) {
       // No width given? Use the image's natural size on this canvas, so a
       // beginner uploads without typing any percentage.
       const requestedRatio = optionalRatio(body.width_ratio);
-      const hasDefault = (await work.partsBySlot(slot.id)).some((p) => p.is_default === 1);
+      const hasDefault = existingParts.some((p) => p.is_default === 1);
 
-      const saved: string[] = [];
       const addedIds: string[] = [];
       let added = 0;
-      let failed: string | null = null;
-      for (const [index, file] of files.entries()) {
-        const check = saveImage(file);
-        if (!check.ok) {
-          failed = check.error;
-          break;
+      for (const file of candidates) {
+        const saved = await storeImage(file);
+        if (!saved.ok) {
+          errors.push(`${file.name}: ${saved.error}`);
+          continue;
         }
-        const size = await readImageSize(file);
-        await putUploadFile(check.path, file);
-        if (!(await uploadExists(check.path))) {
-          failed = "Failed to save the image on the server.";
-          break;
+        try {
+          const partId = await work.addPart({
+            workId: id,
+            // Legacy cards group by `category`; keep it mirroring the slot key.
+            category: slot.slot_key,
+            mediaPath: saved.path,
+            mediaType: file.type,
+            slotId: slot.id,
+            anchorX,
+            anchorY,
+            widthRatio: requestedRatio ?? naturalWidthRatio(saved.size, canvas),
+            naturalW: saved.size?.width ?? null,
+            naturalH: saved.size?.height ?? null,
+            // First variant of a slot becomes its default automatically.
+            isDefault: !hasDefault && added === 0,
+          });
+          addedIds.push(partId);
+          added++;
+        } catch {
+          await removeUpload(saved.path).catch(() => {});
+          errors.push(`${file.name}: failed to save the image on the server.`);
         }
-        saved.push(check.path);
-        const partId = await work.addPart({
-          workId: id,
-          // Legacy cards group by `category`; keep it mirroring the slot key.
-          category: slot.slot_key,
-          mediaPath: check.path,
-          mediaType: file.type,
-          slotId: slot.id,
-          anchorX,
-          anchorY,
-          widthRatio: requestedRatio ?? naturalWidthRatio(size, canvas),
-          naturalW: size?.width ?? null,
-          naturalH: size?.height ?? null,
-          // First variant of a slot becomes its default automatically.
-          isDefault: !hasDefault && index === 0,
-        });
-        addedIds.push(partId);
-        added++;
       }
 
       if (added === 0) {
-        for (const path of saved) {
-          await removeUpload(path);
-        }
-        flashError(c, failed ?? "Upload failed.");
-        return redirect(c, `/studio/works/${id}/slots`);
+        flashError(c, errors.join(" ") || "Upload failed.");
+        return failRedirect(c, `/studio/works/${id}/slots`);
       }
       if (isHtmx(c)) {
         const card = await slotCard(id, slot.id);
         if (!card) return failRedirect(c, `/studio/works/${id}/slots`);
         const fresh = card.g.parts.filter((p) => addedIds.includes(p.id));
+        const triggers: Record<string, unknown> = {};
         // If a new image became the default, the canvas must show it too.
         if (card.g.defaultId && addedIds.includes(card.g.defaultId)) {
-          c.header(
-            "HX-Trigger",
-            JSON.stringify({ "cosign:variant": layerPayload(card) })
-          );
+          triggers["cosign:variant"] = layerPayload(card);
+        }
+        if (errors.length > 0) {
+          triggers["cosign:toast"] = { type: "error", message: errors.join(" ") };
+        }
+        if (Object.keys(triggers).length > 0) {
+          c.header("HX-Trigger", JSON.stringify(triggers));
         }
         return c.html(
           [
@@ -1443,11 +1582,18 @@ export function workAdminController(db: Db) {
         );
       }
 
-      flashSuccess(
-        c,
-        `${added} variant${added === 1 ? "" : "s"} uploaded to “${slot.label}”` +
-          (failed ? ` — stopped early: ${failed}` : ".")
-      );
+      if (errors.length > 0) {
+        flashError(
+          c,
+          `${added} variant${added === 1 ? "" : "s"} uploaded to “${slot.label}”. ` +
+            errors.join(" ")
+        );
+      } else {
+        flashSuccess(
+          c,
+          `${added} variant${added === 1 ? "" : "s"} uploaded to “${slot.label}”.`
+        );
+      }
       return redirect(c, `/studio/works/${id}/slots`);
     }
   );
@@ -1479,21 +1625,7 @@ export function workAdminController(db: Db) {
       const card = await slotCard(id, slot.id);
       if (!card) return failRedirect(c, `/studio/works/${id}/slots`);
       // The canvas sits outside this card, so tell the editor what changed.
-      c.header(
-        "HX-Trigger",
-        JSON.stringify({
-          "cosign:variant": {
-            slotKey: slot.slot_key,
-            partId: part.id,
-            src: `/${part.media_path.replace(/^uploads\//, "uploads/")}`,
-            ax: part.anchor_x,
-            ay: part.anchor_y,
-            width: part.width_ratio,
-            override: part.size_override === 1 ? 1 : 0,
-            slotSize: card.g.slot.size_ratio,
-          },
-        })
-      );
+      c.header("HX-Trigger", JSON.stringify({ "cosign:variant": layerPayload(card) }));
       return c.html(renderFragment("studio/partials/slot-card", card));
     }
 
@@ -1530,7 +1662,7 @@ export function workAdminController(db: Db) {
     return redirect(c, `/studio/works/${id}/slots`);
   });
 
-  // POST /studio/works/:id/parts — upload a part image
+  // POST /studio/works/:id/parts — upload one or more part images
   app.post(
     "/works/:id/parts",
     requireAuth(db),
@@ -1539,7 +1671,7 @@ export function workAdminController(db: Db) {
       maxSize: MAX_UPLOAD_BODY,
       onError: (c) => {
         flashError(c, "Upload too large. Max 20MB.");
-        return redirect(c, `/studio/works/${c.req.param("id")!}`);
+        return failRedirect(c, `/studio/works/${c.req.param("id")!}`);
       },
     }),
     async (c) => {
@@ -1549,59 +1681,92 @@ export function workAdminController(db: Db) {
       flashError(c, "Work not found.");
       return redirect(c, "/studio/works");
     }
-    const body = await c.req.parseBody();
-    const category = normalizePart(body.category);
-    const file = body.media;
+    const body = await c.req.parseBody({ all: true });
+    const category = normalizePart(firstString(body.category));
+    const files = fileList(body.media).filter((f) => f.size > 0);
 
     if (!category) {
       flashError(c, "Invalid part category.");
       return redirect(c, `/studio/works/${id}`);
     }
-    if (!(file instanceof File)) {
+    if (files.length === 0) {
       flashError(c, "Choose an image file to upload.");
       return redirect(c, `/studio/works/${id}`);
     }
-    const saved = saveImage(file);
-    if (!saved.ok) {
-      flashError(c, saved.error);
+    if (files.length > MAX_MULTI_FILES) {
+      flashError(c, `Upload at most ${MAX_MULTI_FILES} files at a time.`);
       return redirect(c, `/studio/works/${id}`);
     }
-    const size = await readImageSize(file);
-    await putUploadFile(saved.path, file);
-    if (!(await uploadExists(saved.path))) {
-      flashError(c, "Failed to save the image on the server.");
-      return redirect(c, `/studio/works/${id}`);
-    }
+
     // Legacy upload: map the category onto a slot, creating it on first use.
+    // Several files in one submit land as variants of that same slot.
     const preset = CATEGORY_PRESETS[category]!;
-    const existingSlot = await work.findSlotByKey(id, category);
-    const slot =
-      existingSlot ?? {
-        id: await work.addSlot({
+    let slot: { id: string } | null = await work.findSlotByKey(id, category);
+    const existingParts = slot ? await work.partsBySlot(slot.id) : [];
+    const hasDefault = existingParts.some((p) => p.is_default === 1);
+    const room = Math.max(0, MAX_VARIANTS - existingParts.length);
+    const errors: string[] = [];
+    let candidates = files;
+    if (room === 0) {
+      flashError(c, `This part is full (max ${MAX_VARIANTS} variants).`);
+      return redirect(c, `/studio/works/${id}`);
+    }
+    if (files.length > room) {
+      errors.push(`Only ${room} more variant${room === 1 ? "" : "s"} can be added.`);
+      candidates = files.slice(0, room);
+    }
+
+    const anchorX = fraction(body.anchor_x, preset.partAnchor[0]);
+    const anchorY = fraction(body.anchor_y, preset.partAnchor[1]);
+    const requestedRatio = optionalRatio(body.width_ratio);
+    let added = 0;
+
+    for (const file of candidates) {
+      const saved = await storeImage(file);
+      if (!saved.ok) {
+        errors.push(`${file.name}: ${saved.error}`);
+        continue;
+      }
+      try {
+        if (!slot) {
+          slot = {
+            id: await work.addSlot({
+              workId: id,
+              slotKey: category,
+              label: preset.label,
+              zIndex: preset.z,
+              swappable: 1,
+              anchorX: preset.slotAnchor[0],
+              anchorY: preset.slotAnchor[1],
+            }),
+          };
+        }
+        await work.addPart({
           workId: id,
-          slotKey: category,
-          label: preset.label,
-          zIndex: preset.z,
-          swappable: 1,
-          anchorX: preset.slotAnchor[0],
-          anchorY: preset.slotAnchor[1],
-        }),
-      };
-    const hasDefault = (await work.partsBySlot(slot.id)).some((p) => p.is_default === 1);
-    await work.addPart({
-      workId: id,
-      category,
-      mediaPath: saved.path,
-      mediaType: file.type,
-      slotId: slot.id,
-      anchorX: fraction(body.anchor_x, preset.partAnchor[0]),
-      anchorY: fraction(body.anchor_y, preset.partAnchor[1]),
-      widthRatio: optionalRatio(body.width_ratio) ?? preset.widthRatio,
-      naturalW: size?.width ?? null,
-      naturalH: size?.height ?? null,
-      isDefault: !hasDefault,
-    });
-    flashSuccess(c, "Part added.");
+          category,
+          mediaPath: saved.path,
+          mediaType: file.type,
+          slotId: slot.id,
+          anchorX,
+          anchorY,
+          widthRatio: requestedRatio ?? preset.widthRatio,
+          naturalW: saved.size?.width ?? null,
+          naturalH: saved.size?.height ?? null,
+          isDefault: !hasDefault && added === 0,
+        });
+        added++;
+      } catch {
+        await removeUpload(saved.path).catch(() => {});
+        errors.push(`${file.name}: failed to save the image on the server.`);
+      }
+    }
+
+    if (errors.length > 0) {
+      const prefix = added > 0 ? `${added} part${added === 1 ? "" : "s"} uploaded. ` : "";
+      flashError(c, prefix + errors.join(" "));
+    } else {
+      flashSuccess(c, added === 1 ? "Part added." : `${added} parts added.`);
+    }
     return redirect(c, `/studio/works/${id}`);
   });
 
