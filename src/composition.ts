@@ -212,9 +212,14 @@ export function buildVectorPreview(parts: WorkPart[], viewBox: string): string |
   );
 }
 
+/**
+ * Part anchor as a fraction of its own box. It may sit outside 0..1: dragging
+ * a small layer across the canvas needs an anchor far from its mount point, and
+ * resizing from a corner keeps the opposite edge pinned (anchor shifts with it).
+ */
 function clampUnit(value: number | null | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 0.5;
-  return Math.min(1, Math.max(0, value));
+  return Math.min(100, Math.max(-100, value));
 }
 
 /** Part width as a fraction of the canvas width (defaults to full width). */

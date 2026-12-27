@@ -144,6 +144,68 @@ function naturalWidthRatio(
   return Math.min(1, Math.max(0.01, size.width / canvas.w));
 }
 
+/** Does the image share the artboard's aspect ratio (full-artboard export)? */
+function isArtboardSized(
+  size: { width: number; height: number } | null,
+  canvas: { w: number; h: number }
+): boolean {
+  if (!size || !size.width || !size.height || !canvas.w || !canvas.h) return false;
+  const image = size.width / size.height;
+  const board = canvas.w / canvas.h;
+  return Math.abs(image - board) / board < 0.01;
+}
+
+/**
+ * Where a fresh upload lands. A full-artboard export fills the canvas so every
+ * layer drawn on the same artboard lines up without dragging (blush.design).
+ * Cropped parts keep their natural size and centre on the layer mount.
+ */
+function placement(
+  size: { width: number; height: number } | null,
+  canvas: { w: number; h: number }
+): { widthRatio: number; anchorX: number; anchorY: number; override: boolean } {
+  if (isArtboardSized(size, canvas)) {
+    return { widthRatio: 1, anchorX: 0.5, anchorY: 0.5, override: false };
+  }
+  return {
+    widthRatio: naturalWidthRatio(size, canvas),
+    anchorX: 0.5,
+    anchorY: 0.5,
+    override: false,
+  };
+}
+
+/**
+ * The first upload defines the artboard, like blush.design: an export from a
+ * 1200×1500 artboard becomes the work's canvas instead of being squeezed into
+ * 900×1200. Only the untouched default is replaced, so an explicit /canvas
+ * choice stays. Returns null when the upload has no readable size.
+ */
+const DEFAULT_VIEW_BOX = "0 0 900 1200";
+function nextArtboard(
+  item: { view_box: string | null },
+  hasParts: boolean,
+  size: { width: number; height: number } | null
+): { w: number; h: number } | null {
+  if (hasParts || !size || !size.width || !size.height) return null;
+  if ((item.view_box || DEFAULT_VIEW_BOX) !== DEFAULT_VIEW_BOX) return null;
+  return { w: size.width, h: size.height };
+}
+
+/** A new variant lands on the same mount as the layer's default variant. */
+function inheritPlacement(
+  base: { anchor_x: number; anchor_y: number; width_ratio: number | null; size_override: number } | undefined,
+  spot: { widthRatio: number; anchorX: number; anchorY: number; override: boolean }
+) {
+  if (!base) return spot;
+  return {
+    widthRatio: base.size_override === 1 && base.width_ratio ? base.width_ratio : spot.widthRatio,
+    anchorX: base.anchor_x,
+    anchorY: base.anchor_y,
+    override: base.size_override === 1,
+  };
+}
+
 /**
  * Layer + variant + stacking order from an SVG file name.
  *
@@ -758,8 +820,8 @@ export function workAdminController(db: Db) {
       const part = await work.findPart(partId);
       if (!part || part.work_id !== workId) continue;
       const next = {
-        anchorX: Math.min(2, Math.max(-1, entry.ax ?? part.anchor_x)),
-        anchorY: Math.min(2, Math.max(-1, entry.ay ?? part.anchor_y)),
+        anchorX: Math.min(100, Math.max(-100, entry.ax ?? part.anchor_x)),
+        anchorY: Math.min(100, Math.max(-100, entry.ay ?? part.anchor_y)),
         widthRatio:
           entry.size === undefined
             ? part.width_ratio
@@ -1068,10 +1130,12 @@ export function workAdminController(db: Db) {
         return failRedirect(c, `/studio/works/${id}/slots`);
       }
 
-      const canvas = parseViewBox(await work.viewBox(id));
+      let canvas = parseViewBox(await work.viewBox(id));
       const before = (await work.slots(id)).length;
       let slotCount = before;
       const errors: string[] = [];
+      const hadParts = (await work.parts(id)).length > 0;
+      let canvasSettled = hadParts;
 
       // Same-base files (`head-1.png`, `head-2.png`) land as variants of one
       // layer instead of spawning one layer per file. Different names keep
@@ -1123,6 +1187,16 @@ export function workAdminController(db: Db) {
             errors.push(`${file.name}: ${saved.error}`);
             continue;
           }
+          if (!canvasSettled) {
+            const board = nextArtboard(item, hadParts || added > 0, saved.size);
+            if (board) {
+              canvas = board;
+              await work.setViewBox(id, `0 0 ${board.w} ${board.h}`);
+            }
+            canvasSettled = true;
+          }
+          const base = existingParts.find((p) => p.is_default === 1) ?? existingParts[0];
+          const spot = inheritPlacement(base, placement(saved.size, canvas));
           try {
             if (!slot) {
               const newId = await work.addSlot({
@@ -1131,8 +1205,8 @@ export function workAdminController(db: Db) {
                 label: group.label,
                 zIndex: topZ(await work.slots(id)),
                 swappable: 1,
-                anchorX: 0.5,
-                anchorY: 0.5,
+                anchorX: spot.anchorX,
+                anchorY: spot.anchorY,
               });
               slot = { id: newId };
               created = true;
@@ -1144,9 +1218,10 @@ export function workAdminController(db: Db) {
               mediaPath: saved.path,
               mediaType: file.type,
               slotId: slot.id,
-              anchorX: 0.5,
-              anchorY: 0.5,
-              widthRatio: naturalWidthRatio(saved.size, canvas),
+              anchorX: spot.anchorX,
+              anchorY: spot.anchorY,
+              widthRatio: spot.widthRatio,
+              sizeOverride: spot.override,
               naturalW: saved.size?.width ?? null,
               naturalH: saved.size?.height ?? null,
               isDefault: !hasDefault && addedHere === 0,
@@ -1511,12 +1586,20 @@ export function workAdminController(db: Db) {
       }
 
       const canvas = parseViewBox(item.view_box);
-      const anchorX = fraction(body.anchor_x, 0.5);
-      const anchorY = fraction(body.anchor_y, 0.5);
+      const requestedAnchorX =
+        body.anchor_x === undefined || String(body.anchor_x).trim() === ""
+          ? null
+          : fraction(body.anchor_x, 0.5);
+      const requestedAnchorY =
+        body.anchor_y === undefined || String(body.anchor_y).trim() === ""
+          ? null
+          : fraction(body.anchor_y, 0.5);
       // No width given? Use the image's natural size on this canvas, so a
       // beginner uploads without typing any percentage.
       const requestedRatio = optionalRatio(body.width_ratio);
       const hasDefault = existingParts.some((p) => p.is_default === 1);
+      let currentCanvas = canvas;
+      let canvasSettled = (await work.parts(id)).length > 0;
 
       const addedIds: string[] = [];
       let added = 0;
@@ -1526,6 +1609,18 @@ export function workAdminController(db: Db) {
           errors.push(`${file.name}: ${saved.error}`);
           continue;
         }
+        if (!canvasSettled) {
+          const board = nextArtboard(item, false, saved.size);
+          if (board) {
+            currentCanvas = board;
+            await work.setViewBox(id, `0 0 ${board.w} ${board.h}`);
+          }
+          canvasSettled = true;
+        }
+        const spot = inheritPlacement(
+          existingParts.find((p) => p.is_default === 1) ?? existingParts[0],
+          placement(saved.size, currentCanvas)
+        );
         try {
           const partId = await work.addPart({
             workId: id,
@@ -1534,9 +1629,10 @@ export function workAdminController(db: Db) {
             mediaPath: saved.path,
             mediaType: file.type,
             slotId: slot.id,
-            anchorX,
-            anchorY,
-            widthRatio: requestedRatio ?? naturalWidthRatio(saved.size, canvas),
+            anchorX: requestedAnchorX ?? spot.anchorX,
+            anchorY: requestedAnchorY ?? spot.anchorY,
+            widthRatio: requestedRatio ?? spot.widthRatio,
+            sizeOverride: spot.override,
             naturalW: saved.size?.width ?? null,
             naturalH: saved.size?.height ?? null,
             // First variant of a slot becomes its default automatically.
@@ -1719,6 +1815,8 @@ export function workAdminController(db: Db) {
     const anchorX = fraction(body.anchor_x, preset.partAnchor[0]);
     const anchorY = fraction(body.anchor_y, preset.partAnchor[1]);
     const requestedRatio = optionalRatio(body.width_ratio);
+    const hadParts = (await work.parts(id)).length > 0;
+    let canvasSettled = hadParts;
     let added = 0;
 
     for (const file of candidates) {
@@ -1726,6 +1824,11 @@ export function workAdminController(db: Db) {
       if (!saved.ok) {
         errors.push(`${file.name}: ${saved.error}`);
         continue;
+      }
+      if (!canvasSettled) {
+        const board = nextArtboard(item, hadParts || added > 0, saved.size);
+        if (board) await work.setViewBox(id, `0 0 ${board.w} ${board.h}`);
+        canvasSettled = true;
       }
       try {
         if (!slot) {

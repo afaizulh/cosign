@@ -1456,8 +1456,9 @@ describe("Web — HTMX partial swaps (no page reload)", () => {
       ay: 0.5,
       override: 0,
     });
-    // Natural width on the default 900px canvas: 140/900.
-    expect(trigger["cosign:variant"].width).toBeCloseTo(140 / 900, 3);
+    // The first upload defines the artboard, so an artboard-sized layer
+    // fills the canvas (blush.design behaviour).
+    expect(trigger["cosign:variant"].width).toBeCloseTo(1, 3);
     expect(trigger["cosign:variant"].src).toMatch(/^\/uploads\/.+\.png$/);
 
     await app.request(`/studio/works/${workId}/delete`, {
@@ -2001,9 +2002,10 @@ describe("Web — saving the arrangement is seamless", () => {
     const trigger = JSON.parse(res.headers.get("HX-Trigger") ?? "{}");
     expect(trigger["cosign:saved"]).toMatchObject({ scope: "layout", message: "Position saved" });
 
-    // it really saved
+    // it really saved (first upload set the 140×150 artboard; layer fills it,
+    // so slot_y 0.25 puts its centre at 25% → top = 25% − 50% = −25%)
     const html = await (await app.request(`/works/${workId}`)).text();
-    expect(html).toContain("top: 18.75%");
+    expect(html).toContain("top: -25%");
 
     // without the header it still redirects (no-JS path)
     const plain = await app.request(`/studio/works/${workId}/layout`, {
@@ -2520,6 +2522,97 @@ describe("Web — bulk variant upload + seamless canvas wiring", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("HX-Redirect")).toBe(`/studio/works/${workId}/slots`);
     expect(await res.text()).toBe("");
+
+    await app.request(`/studio/works/${workId}/delete`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+    });
+  });
+});
+
+describe("Web � artboard follows the artwork (blush-like)", () => {
+  async function makeWork(title = "Artboard") {
+    const app = await createTestApp();
+    const cookie = await registerUser(app);
+    const create = await app.request("/studio/works", {
+      method: "POST",
+      headers: { cookie, ...formPostHeaders },
+      body: new URLSearchParams({ title, description: "", category: "design" }).toString(),
+    });
+    const workId = create.headers.get("location")!.split("/").pop()!;
+    return { app, cookie, workId };
+  }
+
+  test("first upload sets the canvas to the artboard size and fills it", async () => {
+    const { app, cookie, workId } = await makeWork();
+    const form = new FormData();
+    form.append("media", pngFile("head.png", 1200, 1500));
+    form.append("media", pngFile("body.png", 1200, 1500));
+    await app.request(`/studio/works/${workId}/layers/drop`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+      body: form,
+    });
+
+    const builder = await (await app.request(`/studio/works/${workId}/slots`, { headers: { cookie } })).text();
+    expect(builder).toContain("aspect-ratio: 1200 / 1500");
+    // Layers exported on the same artboard land exactly on top of each other.
+    expect(builder).toContain("left: 0%");
+    expect(builder).toContain("top: 0%");
+    expect(builder).toContain("width: 100%");
+    expect(builder).toContain("height: 100%");
+
+    await app.request(`/studio/works/${workId}/delete`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+    });
+  });
+
+  test("a cropped part still gets its natural size while the canvas stays the artboard", async () => {
+    const { app, cookie, workId } = await makeWork();
+    const l1 = new FormData();
+    l1.append("media", pngFile("base.png", 1200, 1500));
+    await app.request(`/studio/works/${workId}/layers/drop`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+      body: l1,
+    });
+    const l2 = new FormData();
+    l2.append("media", pngFile("head.png", 240, 200));
+    await app.request(`/studio/works/${workId}/layers/drop`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+      body: l2,
+    });
+
+    const publicHtml = await (await app.request(`/works/${workId}`)).text();
+    expect(publicHtml).toContain("aspect-ratio: 1200 / 1500");
+    // A cropped part with a different aspect keeps its natural size: 240/1200.
+    expect(publicHtml).toContain("width: 20%");
+
+    await app.request(`/studio/works/${workId}/delete`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+    });
+  });
+
+  test("an explicit canvas choice is never replaced by a later upload", async () => {
+    const { app, cookie, workId } = await makeWork();
+    await app.request(`/studio/works/${workId}/canvas`, {
+      method: "POST",
+      headers: { cookie, ...formPostHeaders },
+      body: new URLSearchParams({ canvas_w: "400", canvas_h: "500" }).toString(),
+    });
+    const form = new FormData();
+    form.append("media", pngFile("head.png", 800, 800));
+    await app.request(`/studio/works/${workId}/layers/drop`, {
+      method: "POST",
+      headers: { cookie, ...formHeaders },
+      body: form,
+    });
+
+    const builder = await (await app.request(`/studio/works/${workId}/slots`, { headers: { cookie } })).text();
+    expect(builder).toContain("aspect-ratio: 400 / 500");
 
     await app.request(`/studio/works/${workId}/delete`, {
       method: "POST",
