@@ -158,3 +158,155 @@ describe("canvas editor (DOM)", () => {
     expect(win.location.search).toBe(`?preview=${canvasImage().dataset.partId}`);
   });
 });
+
+describe("canvas editor — Ctrl+S + autosave", () => {
+  /** Wait for the debounced autosave (700 ms) to fire. */
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  test("Ctrl+S submits the layout form exactly once (preventDefault)", async () => {
+    const { win, dragCanvas } = await mountBuilder();
+    let submits = 0;
+    const form = win.document.getElementById("layout-form") as unknown as { requestSubmit: () => void; dataset: Record<string, string | undefined> };
+    (form as unknown as { requestSubmit: () => void }).requestSubmit = () => {
+      submits++;
+    };
+
+    dragCanvas(260);
+    const event = new win.KeyboardEvent("keydown", {
+      key: "s",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    win.document.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(submits).toBe(1);
+
+    // Ctrl+S again without new edits must not double-save.
+    win.document.dispatchEvent(
+      new win.KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true, cancelable: true })
+    );
+    expect(submits).toBe(1);
+  });
+
+  test("an edit auto-saves without any keyboard shortcut", async () => {
+    const { win, dragCanvas } = await mountBuilder();
+    let submits = 0;
+    const form = win.document.getElementById("layout-form") as unknown as { requestSubmit: () => void; dataset: Record<string, string | undefined> };
+    (form as unknown as { requestSubmit: () => void }).requestSubmit = () => {
+      submits++;
+    };
+
+    dragCanvas(260);
+    expect(form.dataset.dirty).toBe("1");
+    await wait(800);
+    expect(submits).toBe(1);
+  });
+
+  test("the save confirmation clears dirty state and stops the autosave", async () => {
+    const { win, dragCanvas } = await mountBuilder();
+    let submits = 0;
+    const form = win.document.getElementById("layout-form") as unknown as { requestSubmit: () => void; dataset: Record<string, string | undefined> };
+    (form as unknown as { requestSubmit: () => void }).requestSubmit = () => {
+      submits++;
+    };
+
+    dragCanvas(260);
+    win.document.dispatchEvent(
+      new win.KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true, cancelable: true })
+    );
+    expect(submits).toBe(1);
+
+    win.document.dispatchEvent(
+      new win.CustomEvent("cosign:saved-scope", {
+        detail: { value: { scope: "layout" } },
+      })
+    );
+    expect(form.dataset.dirty).toBeUndefined();
+    await wait(800);
+    expect(submits).toBe(1); // the pending debounce was cancelled
+  });
+
+  test("edits made while a save is in flight are saved again, not dropped", async () => {
+    const { win, dragCanvas } = await mountBuilder();
+    let submits = 0;
+    const form = win.document.getElementById("layout-form") as unknown as { requestSubmit: () => void; dataset: Record<string, string | undefined> };
+    (form as unknown as { requestSubmit: () => void }).requestSubmit = () => {
+      submits++;
+    };
+
+    dragCanvas(260);
+    win.document.dispatchEvent(
+      new win.KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true, cancelable: true })
+    );
+    expect(submits).toBe(1);
+
+    // Another drag while the first request is still unanswered.
+    dragCanvas(300);
+    win.document.dispatchEvent(
+      new win.CustomEvent("cosign:saved-scope", {
+        detail: { value: { scope: "layout" } },
+      })
+    );
+    expect(form.dataset.dirty).toBe("1");
+    await wait(800);
+    expect(submits).toBe(2);
+  });
+
+  test("a quick action carrying the pending layout does not trigger a second save", async () => {
+    const { win, dragCanvas } = await mountBuilder();
+    const layoutForm = win.document.getElementById("layout-form") as unknown as {
+      requestSubmit: () => void;
+      dataset: Record<string, string | undefined>;
+    };
+    let layoutSubmits = 0;
+    layoutForm.requestSubmit = () => {
+      layoutSubmits++;
+    };
+
+    const cardForm = win.document.querySelector(
+      "#slot-card-" + win.document.querySelector("#compose img[data-slot-id]")!.getAttribute("data-slot-id") + " form[hx-post]"
+    ) as unknown as {
+      dispatchEvent: (event: unknown) => boolean;
+      dataset: Record<string, string | undefined>;
+    };
+    expect(cardForm).toBeTruthy();
+
+    dragCanvas(260);
+    cardForm.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }));
+    win.document.dispatchEvent(
+      new win.CustomEvent("htmx:beforeRequest", { detail: { elt: cardForm } })
+    );
+    win.document.dispatchEvent(
+      new win.CustomEvent("htmx:afterRequest", {
+        detail: { elt: cardForm, successful: true },
+      })
+    );
+
+    expect(layoutForm.dataset.dirty).toBeUndefined();
+    await wait(800);
+    expect(layoutSubmits).toBe(0);
+  });
+
+  test("choosing files in an upload picker submits the form immediately", async () => {
+    const { win, workId } = await mountBuilder();
+    const input = win.document.getElementById("drop-input") as unknown as {
+      files: unknown;
+      dispatchEvent: (event: unknown) => boolean;
+      value?: string;
+    };
+    const form = win.document.getElementById("drop-form") as unknown as {
+      requestSubmit: () => void;
+    };
+    let submits = 0;
+    (form as unknown as { requestSubmit: () => void }).requestSubmit = () => {
+      submits++;
+    };
+
+    const file = new win.File(["x"], "head.png", { type: "image/png" });
+    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    input.dispatchEvent(new win.Event("change", { bubbles: true }));
+    expect(submits).toBe(1);
+    void workId;
+  });
+});
