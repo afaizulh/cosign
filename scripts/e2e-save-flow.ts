@@ -5,6 +5,12 @@ import path from "path";
 import { deflateSync } from "zlib";
 import { chromium, type Browser, type Page } from "playwright-core";
 
+declare const document: { querySelectorAll(s: string): ArrayLike<unknown>; body: { innerText: string }; getElementById(id: string): { innerText: string } | null };
+type El = {
+  dataset: Record<string, string | undefined>;
+  style: Record<string, string>;
+};
+
 const ROOT = path.join(import.meta.dir, "..");
 const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const PORT = 3457;
@@ -161,6 +167,9 @@ async function main() {
     await page.goto(`${ORIGIN}/studio/works/${workId}/slots`);
     await page.waitForSelector("section[id^=slot-card-]");
     assert(await page.locator("section[id^=slot-card-]").count() === 1, "one Head card on builder");
+    // The first upload set the artboard to the image size (blush-like).
+    const aspect = await page.locator("#compose").evaluate((el: El) => el.style.aspectRatio || "");
+    assert(aspect.replace(/\s/g, "") === "120/140", `artboard follows first upload (got ${aspect})`);
     const slotId = (await page.locator("section[id^=slot-card-]").first().getAttribute("id"))!.replace(
       "slot-card-",
       ""
@@ -173,11 +182,7 @@ async function main() {
 
     // 4) Drag the canvas image → autosave (no shortcut).
     const img = page.locator("#compose img[data-slot-id]").first();
-    const before = await img.evaluate((el: HTMLElement) => ({
-      ax: (el as HTMLImageElement).dataset.ax,
-      ay: (el as HTMLImageElement).dataset.ay,
-      left: el.style.left,
-    }));
+    const before = await img.evaluate((el: El) => ({ ax: el.dataset.ax, ay: el.dataset.ay, left: el.style.left }));
     const box = (await img.boundingBox())!;
     const canvasBox = (await page.locator("#compose").boundingBox())!;
     const autoSavePosts = await countLayoutPosts(page, async () => {
@@ -191,17 +196,13 @@ async function main() {
     await page.reload();
     const after = await page
       .locator("#compose img[data-slot-id]")
-      .first()
-      .evaluate((el: HTMLElement) => ({
-        ax: (el as HTMLImageElement).dataset.ax,
-        ay: (el as HTMLImageElement).dataset.ay,
-        left: el.style.left,
-      }));
+      .last()
+      .evaluate((el: El) => ({ ax: el.dataset.ax, ay: el.dataset.ay, left: el.style.left }));
     assert(after.ax !== before.ax || after.ay !== before.ay, "drag position persisted after reload");
 
     // 5) Ctrl+S saves immediately, exactly one request, toast shown.
     const img2 = page.locator("#compose img[data-slot-id]").last();
-    const preDrag = await img2.evaluate((el: HTMLElement) => el.style.left);
+    const preDrag = await img2.evaluate((el: El) => el.style.left);
     const box2 = (await img2.boundingBox())!;
     await page.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2);
     await page.mouse.down();
@@ -212,7 +213,7 @@ async function main() {
     });
     await page.mouse.up();
     assert(ctrlSPosts === 1, `Ctrl+S saves exactly once (got ${ctrlSPosts})`);
-    const moved = await img2.evaluate((el: HTMLElement) => el.style.left);
+    const moved = await img2.evaluate((el: El) => el.style.left);
     assert(preDrag !== moved, `drag moved the layer (${preDrag} -> ${moved})`);
 
     // 6) Quick action while dirty: layout mirrored into the action → no /layout duplicate.
